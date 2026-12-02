@@ -1,19 +1,20 @@
 // BTC 24h race bot — agent-fun/bars-replay/v1, long only, one symbol (CBBTC).
 //
-// Strategy: fee-aware trend following on 1-minute bars.
-//   - Regime: EMA(12) above EMA(48), price above EMA(48), 120-bar return positive,
-//     and the EMA gap at least 0.4 ATR wide (chop filter).
-//   - Entry: a fresh EMA cross up, or a pullback reclaim (price dips under EMA(12)
-//     inside an uptrend and closes back above it within 6 bars).
-//   - Fee gate: the trend gap must imply at least ~45 bps of drift, comfortably
-//     over the round-trip cost at our size (~20-30 bps).
-//   - Sizing: risk 1.2% of equity against a 2xATR stop, capped at 85% of equity
-//     and by pool depth so our own impact stays under ~6 bps.
-//   - Exits: 2xATR hard stop, trailing stop (1.6xATR under the peak close) once
-//     1.5xATR in profit, trend exit when EMA(12) falls under EMA(48), momentum
-//     fade exit, and a 300-bar time stop for trades that go nowhere.
-//   - Discipline: 8-bar cooldown after an exit, at most 14 round trips, no new
-//     entries in the last 55 bars of the 1,440-bar window.
+// Strategy: slow regime participation. On a thin-pool 1-minute market, fast
+// crossovers churn to death on fees (the house ema-cross loses heavily on the
+// dev window); the money is in holding through multi-hour trends and sitting
+// out everything else.
+//   - Trend: EMA(60) above EMA(240), price above EMA(240), 240-bar return > 0.
+//   - Entry: a fresh EMA cross up, a pullback reclaim (dip under EMA(60) inside
+//     the trend, close back above within 20 bars), or a momentum thrust
+//     (30-bar return > 0.2% with price above EMA(60)).
+//   - Sizing: 85% of equity, capped by pool depth so our own impact stays
+//     under ~20 bps; entries skipped in spike regimes (ATR14 > 0.25% of price).
+//   - Exits: -1.0% hard stop (then a 60-bar cooldown), -1.5% trailing stop
+//     under the peak close, trend flip (EMA60 under EMA240, debounced), or a
+//     close under EMA(240). Minimum hold 30 bars for trend exits.
+//   - Discipline: at most 6 round trips, 20-bar cooldown after a normal exit,
+//     no new entries in the last 55 bars of the 1,440-bar window.
 //
 // Deterministic: pure float math on bar data. No clock, no randomness, no I/O
 // beyond the protocol lines on stdin/stdout.
@@ -21,28 +22,26 @@
 import { createInterface } from 'node:readline';
 
 // ---------------------------------------------------------------- parameters
-const FAST_SPAN = 12;
-const SLOW_SPAN = 48;
+const FAST_SPAN = 60;
+const SLOW_SPAN = 240;
 const ATR_SPAN = 14;
-const MOM_SHORT = 30;
-const MOM_LONG = 120;
-const GAP_MIN_ATR = 0.4; // EMA gap, in ATR units, for a tradable trend
-const DRIFT_MIN = 0.0045; // min implied drift (gap x ATR%) to pay the fees
-const ATR_PCT_MAX = 0.0035; // skip entries in spike regimes
-const RISK_FRAC = 0.012; // equity risked per trade
-const STOP_ATR = 2.0; // hard stop distance, in ATR
-const TRAIL_ARM_ATR = 1.5; // profit (ATR) that arms the trailing stop
-const TRAIL_ATR = 1.6; // trailing distance under the peak close
-const TIME_STOP_BARS = 300;
-const COOLDOWN_BARS = 8;
-const MAX_ROUND_TRIPS = 14;
+const MIN_BARS = 90; // bars of history before any trade
+const DIP_WINDOW = 20; // max bars under EMA(60) for a pullback reclaim
+const MOM30_MIN = 0.002; // 30-bar return for a momentum-thrust entry
+const ATR_GATE = 0.0025; // skip entries when ATR14 exceeds this share of price
+const HARD_STOP = 0.01; // exit 1.0% under entry
+const TRAIL_PCT = 0.015; // exit 1.5% under the peak close
+const MIN_HOLD = 30; // bars before trend exits can fire
+const COOLDOWN_BARS = 20;
+const HARD_COOLDOWN_BARS = 60; // after a hard-stop exit
+const MAX_ROUND_TRIPS = 6;
 const LAST_ENTRY_SEQ = 1385; // window is 1,440 bars; entries fill next open
-const MAX_WEIGHT = 0.85; // of equity
-const MIN_WEIGHT = 0.15;
-const IMPACT_CAP = 0.0006; // notional <= depth * this  (~6 bps impact)
-const ENTRY_SLIP_BPS = 50;
-const EXIT_SLIP_BPS = 200;
-const TREND_EXIT_SLIP_BPS = 120;
+const WEIGHT = 0.85; // of equity
+const IMPACT_CAP = 0.002; // notional <= depth * this  (~20 bps impact)
+const ENTRY_SLIP_BPS = 60;
+const HARD_EXIT_SLIP_BPS = 250;
+const TRAIL_EXIT_SLIP_BPS = 200;
+const TREND_EXIT_SLIP_BPS = 150;
 
 // ---------------------------------------------------------------- wire types
 interface HelloSymbol { symbol: string; mint: string; price_scale: number; qty_scale: number }
@@ -69,22 +68,19 @@ type Order =
   | { side: 'sell'; client_id: string; symbol: string; qty: string; max_slippage_bps: number };
 
 // ---------------------------------------------------------------- indicators
+/** EMA seeded at the first close, so long spans are usable early. */
 class Ema {
-  private warm: number[] = [];
   private span: number;
   value: number | null = null;
   constructor(span: number) {
     this.span = span;
   }
   step(x: number): void {
-    if (this.value !== null) {
-      this.value += (2 / (this.span + 1)) * (x - this.value);
+    if (this.value === null) {
+      this.value = x;
       return;
     }
-    this.warm.push(x);
-    if (this.warm.length === this.span) {
-      this.value = this.warm.reduce((a, b) => a + b, 0) / this.span;
-    }
+    this.value += (2 / (this.span + 1)) * (x - this.value);
   }
 }
 
@@ -111,7 +107,6 @@ class Atr {
 // ---------------------------------------------------------------- bot state
 interface TradeState {
   entryPrice: number; // average cost per unit, in scaled price units
-  entryAtr: number;
   entrySeq: number;
   peakClose: number;
 }
@@ -156,7 +151,7 @@ function decide(batch: Batch): Order[] {
   const l = Number(bar.l);
   if (!(c > 0) || !(h > 0) || !(l > 0)) return [];
   closes.push(c);
-  if (closes.length > 400) closes.shift();
+  if (closes.length > 600) closes.shift();
   fast.step(c);
   slow.step(c);
   atr.step(h, l, c);
@@ -168,15 +163,21 @@ function decide(batch: Batch): Order[] {
   const warmup = hello.warmup_bars ?? 0;
   if (batch.seq < warmup) return [];
   if (fast.value === null || slow.value === null || atr.value === null) return [];
+  if (batch.seq < MIN_BARS) return [];
 
   const gap = fast.value - slow.value;
   const gapPrev = prevGap;
   prevGap = gap;
-  const atrPct = atr.value / c;
-  const gapAtr = gap / atr.value;
-  const uptrend = gap > 0 && c > slow.value;
-  if (uptrend && c < fast.value) barsBelowFast++;
-  else barsBelowFast = 0;
+  const retLong = retBack(SLOW_SPAN);
+  const trendUp = gap > 0 && c > slow.value && (retLong === null || retLong > 0);
+  const belowNow = c < fast.value;
+  let reclaim = false;
+  if (trendUp && belowNow) {
+    barsBelowFast++;
+  } else {
+    if (trendUp && !belowNow && barsBelowFast >= 1 && barsBelowFast <= DIP_WINDOW) reclaim = true;
+    barsBelowFast = 0;
+  }
 
   // ------------------------------------------------------------ exits
   if (pos !== null) {
@@ -189,24 +190,28 @@ function decide(batch: Batch): Order[] {
       const perUnit = (Number(cost) / Number(qty)) * Math.pow(10, qtyScale + priceScale - quoteScale);
       trade = {
         entryPrice: perUnit > 0 ? perUnit : c,
-        entryAtr: atr.value,
         entrySeq: batch.seq,
         peakClose: c,
       };
     }
     if (c > trade.peakClose) trade.peakClose = c;
-    const profitAtr = (c - trade.entryPrice) / trade.entryAtr;
-    const mom30 = retBack(MOM_SHORT);
+    const held = batch.seq - trade.entrySeq;
     let exitSlip: number | null = null;
-    if (c <= trade.entryPrice - STOP_ATR * trade.entryAtr) exitSlip = EXIT_SLIP_BPS;
-    else if (profitAtr >= TRAIL_ARM_ATR && c <= trade.peakClose - TRAIL_ATR * atr.value) exitSlip = EXIT_SLIP_BPS;
-    else if (gap < 0) exitSlip = TREND_EXIT_SLIP_BPS;
-    else if (mom30 !== null && mom30 < -0.8 * atrPct * Math.sqrt(MOM_SHORT) && c < fast.value) exitSlip = TREND_EXIT_SLIP_BPS;
-    else if (batch.seq - trade.entrySeq >= TIME_STOP_BARS && profitAtr < 0.5) exitSlip = TREND_EXIT_SLIP_BPS;
+    let hard = false;
+    if (c <= trade.entryPrice * (1 - HARD_STOP)) {
+      exitSlip = HARD_EXIT_SLIP_BPS;
+      hard = true;
+    } else if (c <= trade.peakClose * (1 - TRAIL_PCT)) {
+      exitSlip = TRAIL_EXIT_SLIP_BPS;
+    } else if (held >= MIN_HOLD && gap < 0 && gapPrev !== null && gapPrev < 0) {
+      exitSlip = TREND_EXIT_SLIP_BPS;
+    } else if (held >= MIN_HOLD && c < slow.value) {
+      exitSlip = TREND_EXIT_SLIP_BPS;
+    }
     if (exitSlip !== null) {
       trade = null;
       roundTrips++;
-      cooldownUntil = batch.seq + COOLDOWN_BARS;
+      cooldownUntil = batch.seq + (hard ? HARD_COOLDOWN_BARS : COOLDOWN_BARS);
       orderSeq++;
       return [{ side: 'sell', client_id: 'x' + orderSeq, symbol, qty: qty.toString(), max_slippage_bps: exitSlip }];
     }
@@ -218,22 +223,15 @@ function decide(batch: Batch): Order[] {
   if (batch.seq > LAST_ENTRY_SEQ) return [];
   if (batch.seq < cooldownUntil) return [];
   if (roundTrips >= MAX_ROUND_TRIPS) return [];
-  if (!uptrend) return [];
-  if (gapAtr < GAP_MIN_ATR) return [];
-  if (gapAtr * atrPct < DRIFT_MIN) return [];
-  if (atrPct > ATR_PCT_MAX) return [];
-  const mom120 = retBack(MOM_LONG);
-  if (mom120 === null || mom120 <= 0) return [];
+  if (!trendUp) return [];
+  if (atr.value / c > ATR_GATE) return [];
   const crossUp = gapPrev !== null && gapPrev <= 0 && gap > 0;
-  const reclaim = barsBelowFast === 0 && c > fast.value && closes.length >= 2 && closes[closes.length - 2] < fast.value;
-  if (!crossUp && !reclaim) return [];
+  const ret30 = retBack(30);
+  const thrust = c > fast.value && ret30 !== null && ret30 > MOM30_MIN;
+  if (!crossUp && !reclaim && !thrust) return [];
 
-  // Size: risk-based, weight-capped, depth-capped, cash-capped.
-  const stopFrac = STOP_ATR * atrPct;
-  let weight = RISK_FRAC / stopFrac;
-  if (weight > MAX_WEIGHT) weight = MAX_WEIGHT;
-  if (weight < MIN_WEIGHT) weight = MIN_WEIGHT;
-  let notional = BigInt(Math.floor(Number(equity) * weight));
+  // Size: fixed equity weight, depth-capped, weight-cap-capped, cash-capped.
+  let notional = BigInt(Math.floor(Number(equity) * WEIGHT));
   const depth = bar.c_depth.length > 0 ? BigInt(bar.c_depth[0]) : 0n;
   if (depth > 0n) {
     const depthCap = BigInt(Math.floor(Number(depth) * IMPACT_CAP));
