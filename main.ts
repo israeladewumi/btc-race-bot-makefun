@@ -71,8 +71,11 @@ type Order =
 // ---------------------------------------------------------------- indicators
 class Ema {
   private warm: number[] = [];
+  private span: number;
   value: number | null = null;
-  constructor(private span: number) {}
+  constructor(span: number) {
+    this.span = span;
+  }
   step(x: number): void {
     if (this.value !== null) {
       this.value += (2 / (this.span + 1)) * (x - this.value);
